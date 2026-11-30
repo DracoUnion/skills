@@ -1,3 +1,2 @@
-# anti-zhuque 必需依赖（第三方库按正常 pip 导入）
-openai>=1.0
+# anti-zhuque 分析器依赖（纯本地分析，不调用大模型，故无需 openai）
 pydantic>=2.13

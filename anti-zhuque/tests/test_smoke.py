@@ -1,163 +1,116 @@
 # -*- coding: utf-8 -*-
-"""anti-zhuque skill 离线冒烟测试：确定性分析 + 多轮循环，不依赖真实大模型。"""
+"""anti-zhuque skill 离线冒烟测试：确定性分析 + CLI，不依赖真实大模型。"""
 
 import sys
+import json
 from pathlib import Path
-
-import pytest
 
 # 技能的 src/ 加入 sys.path，与项目根路径无关（自包含）
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from anti_zhuque_tool.agent import AntiZhuqueAgent
-from anti_zhuque_tool.orchestrator import AntiZhuqueOrchestrator
-from argparse import Namespace
-
-
-def _agent(tmp_path, fname):
-    abs_fname = str(tmp_path / fname)
-    args = Namespace(
-        fname=abs_fname,
-        model='test-model',
-        mode='article',
-        recur=False,
-        excluding_re='',
-        threads=1,
-        round=1,
-        debug=False,
-        key=None, host=None,
-        user_agent='x', no_stream=True,
-        read_timeout=120, conn_timeout=60,
-        repetition_regex='', no_think=False,
-        retry=10,
-        temp=1, top_p=None, frequency_penalty=None, presence_penalty=None,
-        max_tokens=None, extra_body=None,
-    )
-    return AntiZhuqueAgent(args), args
+from anti_zhuque_tool.analyzer import analyze, is_acceptable
+from anti_zhuque_tool.models import DiagnosisReport, RiskItem
 
 
 def test_split_sentences_and_paragraphs():
-    from anti_zhuque_tool.agent import split_sentences, split_paragraphs
+    from anti_zhuque_tool.analyzer import split_sentences, split_paragraphs
     text = "第一句话很短。\n第二句稍微长一些一点点。！\n\n第三段的内容在这里。"
     assert len(split_sentences(text)) >= 3
     assert len(split_paragraphs(text)) == 3
 
 
-def test_is_acceptable(tmp_path):
-    from anti_zhuque_tool.models import DiagnosisReport, RiskItem
-    agent, _ = _agent(tmp_path, "f.md")
+def test_is_acceptable():
     ok = DiagnosisReport(score=85, risks=[RiskItem(name="x", value=0, threshold=0, risk_level="低")])
     bad = DiagnosisReport(score=70, risks=[RiskItem(name="x", value=0, threshold=0, risk_level="中")])
     high = DiagnosisReport(score=90, risks=[RiskItem(name="x", value=0, threshold=0, risk_level="高")])
-    assert agent.is_acceptable(ok) is True
-    assert agent.is_acceptable(bad) is False
-    assert agent.is_acceptable(high) is False
+    assert is_acceptable(ok) is True
+    assert is_acceptable(bad) is False
+    assert is_acceptable(high) is False
 
 
-def test_multi_round_rewrites_until_acceptable(tmp_path, monkeypatch):
-    from anti_zhuque_tool.models import DiagnosisReport, RiskItem
-    src = tmp_path / "doc.md"
-    src.write_text("AI味文本", encoding="utf8")
-    agent, args = _agent(tmp_path, str(src))
-    args.round = 3
-    orch = AntiZhuqueOrchestrator(args)
-    orch.agent = agent
-
-    reports = [
-        DiagnosisReport(score=40, risks=[RiskItem(name="a", value=0, threshold=0, risk_level="高")]),
-        DiagnosisReport(score=60, risks=[RiskItem(name="a", value=0, threshold=0, risk_level="中")]),
-        DiagnosisReport(score=90, risks=[RiskItem(name="a", value=0, threshold=0, risk_level="低")]),
-    ]
-    rewrite_calls = {"n": 0}
-
-    def fake_analyze(text, mode=None):
-        return reports[rewrite_calls["n"]]
-
-    def fake_rewrite(text, mode=None):
-        rewrite_calls["n"] += 1
-        return f"改写第{rewrite_calls['n']}轮"
-
-    monkeypatch.setattr(agent, "analyze", fake_analyze)
-    monkeypatch.setattr(agent, "rewrite", fake_rewrite)
-
-    orch.step_process_file(str(src))
-    # 2 次改写：第1轮(score40)不达标->改写；第2轮(score60)不达标->改写；第3轮(score90)达标停止
-    assert rewrite_calls["n"] == 2
-    out = tmp_path / "doc_anti.md"
-    assert out.read_text(encoding="utf8") == "改写第2轮"
+def test_analyze_returns_six_risks():
+    text = "此外，首先，我们深入探讨赋能与助力的重要性，这至关重要。其次，这不仅仅是A而是B。"
+    report = analyze(text, 'article')
+    assert len(report.risks) == 6
+    assert report.score <= 100
+    # 命中词应被收集
+    assert "此外" in report.hit_transition_words
+    assert len(report.hit_ai_buzzwords) >= 1
 
 
-def test_multi_round_hits_max_round(tmp_path, monkeypatch):
-    from anti_zhuque_tool.models import DiagnosisReport, RiskItem
-    src = tmp_path / "doc.md"
-    src.write_text("AI味文本", encoding="utf8")
-    agent, args = _agent(tmp_path, str(src))
-    args.round = 2
-    orch = AntiZhuqueOrchestrator(args)
-    orch.agent = agent
-
-    def fake_analyze(text, mode=None):
-        return DiagnosisReport(score=30, risks=[RiskItem(name="a", value=0, threshold=0, risk_level="高")])
-
-    def fake_rewrite(text, mode=None):
-        fake_rewrite.n += 1
-        return f"改写第{fake_rewrite.n}轮"
-    fake_rewrite.n = 0
-
-    monkeypatch.setattr(agent, "analyze", fake_analyze)
-    monkeypatch.setattr(agent, "rewrite", fake_rewrite)
-
-    orch.step_process_file(str(src))
-    assert fake_rewrite.n == 2
-    out = tmp_path / "doc_anti.md"
-    assert out.read_text(encoding="utf8") == "改写第2轮"
-
-
-def test_output_fname_naming(tmp_path):
-    """输出文件命名应为 {原名}_anti.md。"""
-    src = tmp_path / "foo.md"
-    src.write_text("内容", encoding="utf8")
-    args = Namespace(
-        fname=str(tmp_path), model='m', mode='article',
-        recur=False, excluding_re='', threads=1, round=1, debug=False,
-        key=None, host=None,
-        user_agent='x', no_stream=True,
-        read_timeout=120, conn_timeout=60,
-        repetition_regex='', no_think=False,
-        retry=10,
-        temp=1, top_p=None, frequency_penalty=None, presence_penalty=None,
-        max_tokens=None, extra_body=None,
+def test_analyze_ai_flavored_text_not_acceptable():
+    text = (
+        "首先，技术至关重要。其次，它不断演变，具有深远影响。最后，我们深入探讨其底层逻辑。\n\n"
+        "此外，这不仅仅是工具，而是生态。另外，它赋能百业，助力增长，奠定基础。\n\n"
+        "总之，技术彰显价值，具有重要意义，是核心地位的关键角色。"
     )
-    orch = AntiZhuqueOrchestrator(args)
-    ext = "md"
-    ofname = str(src)[:-(len(ext) + 1)] + '_anti.' + ext
-    assert ofname.endswith("foo_anti.md")
-    assert "foo_anti.md" == Path(ofname).name
+    report = analyze(text, 'article')
+    assert report.score < 80
+    assert is_acceptable(report) is False
 
 
-def test_list_input_files_md_only(tmp_path):
+def test_analyze_is_deterministic():
+    text = "此外，首先，深入探讨赋能，这至关重要。这不仅仅是A而是B。"
+    r1 = analyze(text, 'article')
+    r2 = analyze(text, 'article')
+    assert r1.score == r2.score
+    assert r1.hit_ai_buzzwords == r2.hit_ai_buzzwords
+    assert r1.hit_transition_words == r2.hit_transition_words
+
+
+def test_cli_json_single_file(tmp_path, capsys):
+    from anti_zhuque_cli import main
+    src = tmp_path / "doc.md"
+    src.write_text("此外，首先，深入探讨赋能，这至关重要。", encoding="utf8")
+    rc = main([str(src), "--json"])
+    out = capsys.readouterr().out
+    data = json.loads(out)
+    assert isinstance(data, list) and len(data) == 1
+    assert data[0]["file"].endswith("doc.md")
+    assert "acceptable" in data[0]
+    assert len(data[0]["risks"]) == 6
+    assert rc in (0, 1)
+
+
+def test_cli_skips_anti_output(tmp_path, capsys):
+    from anti_zhuque_cli import main, _list_input_files
     (tmp_path / "a.md").write_text("# a\n", encoding="utf8")
-    (tmp_path / "b.md").write_text("# b\n", encoding="utf8")
     (tmp_path / "a_anti.md").write_text("x", encoding="utf8")
     (tmp_path / "note.txt").write_text("x", encoding="utf8")
-    agent, args = _agent(tmp_path, str(tmp_path))
-    orch = AntiZhuqueOrchestrator(args)
-    orch.agent = agent
-    fnames = orch._list_input_files()
+    fnames = _list_input_files(str(tmp_path), recur=False)
     base = [Path(f).name for f in fnames]
     assert "a.md" in base
-    assert "b.md" in base
     assert "a_anti.md" not in base
     assert "note.txt" not in base
 
+    rc = main([str(tmp_path), "--json"])
+    data = json.loads(capsys.readouterr().out)
+    assert all(d["file"].endswith(".md") and not d["file"].endswith("_anti.md") for d in data)
 
-def test_build_rewrite_prompt_fills_sections(tmp_path):
+
+def test_cli_exit_code(tmp_path, capsys, monkeypatch):
+    import anti_zhuque_cli
     from anti_zhuque_tool.models import DiagnosisReport, RiskItem
-    text = "此外，首先，我们深入探讨赋能与助力的重要性，这至关重要。"
-    agent, _ = _agent(tmp_path, "f.md")
-    report = agent.analyze(text, 'article')
-    prompt = agent.build_rewrite_prompt(text, report, 'article')
-    assert '{ai_words_section}' not in prompt
-    assert '{patterns_section}' not in prompt
-    assert '{text}' not in prompt
-    assert '此外' in prompt
+
+    bad = tmp_path / "bad.md"
+    bad.write_text("首先，技术至关重要。其次，不断演变。最后，深入探讨。", encoding="utf8")
+
+    # 未达标 -> 退出码 1（真实分析）
+    assert anti_zhuque_cli.main([str(bad), "--json"]) == 1
+
+    # 达标 -> 退出码 0（用可控的分析结果验证退出码契约）
+    good_report = DiagnosisReport(
+        score=90, risks=[RiskItem(name="x", value=0, threshold=0, risk_level="低")]
+    )
+    monkeypatch.setattr(anti_zhuque_cli, "analyze", lambda text, mode: good_report)
+    assert anti_zhuque_cli.main([str(bad), "--json"]) == 0
+
+
+def test_cli_excluding_regex(tmp_path):
+    from anti_zhuque_cli import _list_input_files
+    (tmp_path / "keep.md").write_text("a", encoding="utf8")
+    (tmp_path / "skip_me.md").write_text("b", encoding="utf8")
+    fnames = _list_input_files(str(tmp_path), recur=False, excluding_re="skip")
+    base = [Path(f).name for f in fnames]
+    assert "keep.md" in base
+    assert "skip_me.md" not in base

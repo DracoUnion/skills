@@ -1,25 +1,13 @@
 # -*- coding: utf-8 -*-
-"""anti-zhuque 子命令的智能体（自包含副本）。
+"""anti-zhuque 确定性分析器（纯 Python，不依赖大模型）。
 
-封装两类能力：
-  1. 确定性的 AI 特征分析（纯 Python，不依赖大模型，移植自 anti-zhuque/analyzer.py）；
-  2. 基于诊断结果构建改写提示词，并调用大模型完成降 AI 率改写。
+只做一件事：对文本做 6 维 AI 特征诊断，返回结构化诊断报告，并判定是否达标。
+改写（降 AI 率）由 agent 按 SKILL.md 的指引完成，本模块不涉及任何大模型调用。
 """
 
 import re
 import math
-import os
-from os import path
 
-from .util import (
-    render_prompt,
-    gen_objs_md5,
-    read_text,
-    write_text,
-    ext_cont_block,
-)
-from .llm import OpenAIClient
-from .pmt import MODE_PMT_MAP
 from .models import DiagnosisReport, RiskItem
 
 
@@ -248,160 +236,87 @@ def calc_cross_paragraph_consistency(paragraphs: list) -> dict:
 
 
 # ============================================================
-#  智能体
+#  诊断
 # ============================================================
 
-class AntiZhuqueAgent:
-    """封装 AI 特征分析（确定性）与降 AI 率改写（大模型调用）。"""
+def analyze(text: str, mode: str = 'article') -> DiagnosisReport:
+    """对文本做 6 维 AI 特征诊断，返回诊断报告（纯 Python，不调用大模型）。"""
+    report = DiagnosisReport()
+    paragraphs = split_paragraphs(text)
+    sentences = split_sentences(text)
+    sentence_lengths = [len(re.sub(r'[^一-龥a-zA-Z0-9]', '', s)) for s in sentences]
 
-    def __init__(self, args):
-        self.model = args.model
-        self.args = args
-        self.mode = getattr(args, 'mode', 'article')
-        self.pj_dir = (
-            path.dirname(args.fname)
-            if path.isfile(args.fname) else
-            path.abspath(args.fname)
-        )
-        self.asset_dir = path.join(self.pj_dir, 'asset')
-        os.makedirs(self.pj_dir, exist_ok=True)
-        os.makedirs(self.asset_dir, exist_ok=True)
-        self.llm = OpenAIClient.from_args(self.args)
+    report.total_chars = len(text)
+    report.total_sentences = len(sentences)
+    report.total_paragraphs = len(paragraphs)
 
-    # ── 确定性分析 ────────────────────────────────────
+    # 1. 突发性
+    burst = calc_burstiness(sentence_lengths)
+    risk_level = "高" if burst["cv"] < 0.2 else ("中" if burst["cv"] < 0.35 else "低")
+    report.risks.append(RiskItem(
+        name="突发性 (Burstiness)", value=burst["cv"], threshold=0.35, risk_level=risk_level,
+        detail=f"句长标准差={burst['std_dev']}，变异系数={burst['cv']}，"
+               f"均匀三连句={burst['uniform_triplets']}/{burst['total_triplets']}",
+    ))
 
-    def analyze(self, text: str, mode: str = None) -> DiagnosisReport:
-        """对文本进行全面 AI 特征分析，返回诊断报告。"""
-        mode = mode or self.mode
-        report = DiagnosisReport()
-        paragraphs = split_paragraphs(text)
-        sentences = split_sentences(text)
-        sentence_lengths = [len(re.sub(r'[^一-龥a-zA-Z0-9]', '', s)) for s in sentences]
+    # 2. 过渡词密度
+    trans = calc_transition_density(text, TRANSITION_WORDS)
+    report.hit_transition_words = trans["unique_hits"]
+    risk_level = "高" if trans["density_per_1k"] > 5 else ("中" if trans["density_per_1k"] > 3 else "低")
+    report.risks.append(RiskItem(
+        name="过渡词密度", value=trans["density_per_1k"], threshold=3.0, risk_level=risk_level,
+        detail=f"命中 {trans['count']} 个过渡词：{', '.join(trans['unique_hits'][:10])}",
+    ))
 
-        report.total_chars = len(text)
-        report.total_sentences = len(sentences)
-        report.total_paragraphs = len(paragraphs)
+    # 3. AI 高频词
+    extra_words = _MODE_EXTRA_WORDS.get(mode, [])
+    ai_words = calc_transition_density(text, AI_BUZZWORDS + extra_words)
+    report.hit_ai_buzzwords = ai_words["unique_hits"]
+    risk_level = "高" if ai_words["density_per_1k"] > 4 else ("中" if ai_words["density_per_1k"] > 2 else "低")
+    report.risks.append(RiskItem(
+        name="AI 高频词密度", value=ai_words["density_per_1k"], threshold=2.0, risk_level=risk_level,
+        detail=f"命中 {ai_words['count']} 个 AI 词：{', '.join(ai_words['unique_hits'][:10])}",
+    ))
 
-        # 1. 突发性
-        burst = calc_burstiness(sentence_lengths)
-        risk_level = "高" if burst["cv"] < 0.2 else ("中" if burst["cv"] < 0.35 else "低")
-        report.risks.append(RiskItem(
-            name="突发性 (Burstiness)", value=burst["cv"], threshold=0.35, risk_level=risk_level,
-            detail=f"句长标准差={burst['std_dev']}，变异系数={burst['cv']}，"
-                   f"均匀三连句={burst['uniform_triplets']}/{burst['total_triplets']}",
-        ))
+    # 4. AI 结构模式
+    patterns = calc_pattern_hits(text)
+    report.hit_patterns = patterns["hits"]
+    risk_level = "高" if patterns["total"] > 3 else ("中" if patterns["total"] > 1 else "低")
+    report.risks.append(RiskItem(
+        name="AI 结构模式", value=patterns["total"], threshold=1, risk_level=risk_level,
+        detail=f"命中 {patterns['total']} 处模式"
+               + (f"：{'、'.join(h['type'] for h in patterns['hits'][:5])}" if patterns["hits"] else ""),
+    ))
 
-        # 2. 过渡词密度
-        trans = calc_transition_density(text, TRANSITION_WORDS)
-        report.hit_transition_words = trans["unique_hits"]
-        risk_level = "高" if trans["density_per_1k"] > 5 else ("中" if trans["density_per_1k"] > 3 else "低")
-        report.risks.append(RiskItem(
-            name="过渡词密度", value=trans["density_per_1k"], threshold=3.0, risk_level=risk_level,
-            detail=f"命中 {trans['count']} 个过渡词：{', '.join(trans['unique_hits'][:10])}",
-        ))
+    # 5. 句式重复率
+    struct = calc_sentence_structure_repetition(sentences)
+    risk_level = "高" if struct["repetition_rate"] > 0.3 else ("中" if struct["repetition_rate"] > 0.15 else "低")
+    report.risks.append(RiskItem(
+        name="句式重复率", value=struct["repetition_rate"], threshold=0.15, risk_level=risk_level,
+        detail=f"相同开头={struct['same_start_groups']}，相同句式={struct['same_pattern_groups']}",
+    ))
 
-        # 3. AI 高频词
-        extra_words = _MODE_EXTRA_WORDS.get(mode, [])
-        ai_words = calc_transition_density(text, AI_BUZZWORDS + extra_words)
-        report.hit_ai_buzzwords = ai_words["unique_hits"]
-        risk_level = "高" if ai_words["density_per_1k"] > 4 else ("中" if ai_words["density_per_1k"] > 2 else "低")
-        report.risks.append(RiskItem(
-            name="AI 高频词密度", value=ai_words["density_per_1k"], threshold=2.0, risk_level=risk_level,
-            detail=f"命中 {ai_words['count']} 个 AI 词：{', '.join(ai_words['unique_hits'][:10])}",
-        ))
+    # 6. 跨段一致性
+    cross = calc_cross_paragraph_consistency(paragraphs)
+    risk_level = "高" if cross["consistency_score"] > 0.85 else ("中" if cross["consistency_score"] > 0.7 else "低")
+    report.risks.append(RiskItem(
+        name="跨段一致性", value=cross["consistency_score"], threshold=0.7, risk_level=risk_level,
+        detail=f"句长段间CV={cross['sentence_len_cv']}，词汇丰富度段间CV={cross['vocab_richness_cv']}",
+    ))
 
-        # 4. AI 结构模式
-        patterns = calc_pattern_hits(text)
-        report.hit_patterns = patterns["hits"]
-        risk_level = "高" if patterns["total"] > 3 else ("中" if patterns["total"] > 1 else "低")
-        report.risks.append(RiskItem(
-            name="AI 结构模式", value=patterns["total"], threshold=1, risk_level=risk_level,
-            detail=f"命中 {patterns['total']} 处模式"
-                   + (f"：{'、'.join(h['type'] for h in patterns['hits'][:5])}" if patterns["hits"] else ""),
-        ))
+    # 综合评分
+    high_count = sum(1 for r in report.risks if r.risk_level == "高")
+    mid_count = sum(1 for r in report.risks if r.risk_level == "中")
+    report.score = max(0, 100 - high_count * 20 - mid_count * 10)
+    if high_count >= 3:
+        report.overall_risk = "高（极可能被标记为 AI）"
+    elif high_count >= 1:
+        report.overall_risk = "中（存在被标记风险）"
+    else:
+        report.overall_risk = "低（较难被检测）"
+    return report
 
-        # 5. 句式重复率
-        struct = calc_sentence_structure_repetition(sentences)
-        risk_level = "高" if struct["repetition_rate"] > 0.3 else ("中" if struct["repetition_rate"] > 0.15 else "低")
-        report.risks.append(RiskItem(
-            name="句式重复率", value=struct["repetition_rate"], threshold=0.15, risk_level=risk_level,
-            detail=f"相同开头={struct['same_start_groups']}，相同句式={struct['same_pattern_groups']}",
-        ))
 
-        # 6. 跨段一致性
-        cross = calc_cross_paragraph_consistency(paragraphs)
-        risk_level = "高" if cross["consistency_score"] > 0.85 else ("中" if cross["consistency_score"] > 0.7 else "低")
-        report.risks.append(RiskItem(
-            name="跨段一致性", value=cross["consistency_score"], threshold=0.7, risk_level=risk_level,
-            detail=f"句长段间CV={cross['sentence_len_cv']}，词汇丰富度段间CV={cross['vocab_richness_cv']}",
-        ))
-
-        # 综合评分
-        high_count = sum(1 for r in report.risks if r.risk_level == "高")
-        mid_count = sum(1 for r in report.risks if r.risk_level == "中")
-        report.score = max(0, 100 - high_count * 20 - mid_count * 10)
-        if high_count >= 3:
-            report.overall_risk = "高（极可能被标记为 AI）"
-        elif high_count >= 1:
-            report.overall_risk = "中（存在被标记风险）"
-        else:
-            report.overall_risk = "低（较难被检测）"
-        return report
-
-    # ── 提示词构建 ────────────────────────────────────
-
-    def build_rewrite_prompt(self, text: str, report: DiagnosisReport, mode: str = None) -> str:
-        """根据诊断结果构建针对性改写提示词。"""
-        mode = mode or self.mode
-        template = MODE_PMT_MAP.get(mode, MODE_PMT_MAP['article'])
-
-        ai_words_lines = []
-        if report.hit_ai_buzzwords:
-            ai_words_lines.append("以下 AI 高频词在你的文本中被检测到，**必须逐一替换**：")
-            for word in report.hit_ai_buzzwords[:20]:
-                ai_words_lines.append(f"- 「{word}」")
-        if report.hit_transition_words:
-            ai_words_lines.append("\n以下过渡词被检测到，**必须删除或替换**：")
-            for word in report.hit_transition_words[:15]:
-                ai_words_lines.append(f"- 「{word}」")
-        ai_words_section = "\n".join(ai_words_lines) if ai_words_lines else "（未检测到明显的 AI 高频词）"
-
-        patterns_lines = []
-        if report.hit_patterns:
-            for p in report.hit_patterns:
-                patterns_lines.append(f"- {p['type']}（出现 {p['count']} 次）")
-        patterns_section = "\n".join(patterns_lines) if patterns_lines else "（未检测到明显的 AI 模式）"
-
-        return render_prompt(
-            template,
-            ai_words_section=ai_words_section,
-            patterns_section=patterns_section,
-            text=text,
-        )
-
-    # ── 大模型改写 ────────────────────────────────────
-
-    def rewrite(self, text: str, mode: str = None) -> str:
-        """分析文本并调用大模型完成降 AI 率改写（带文件缓存）。"""
-        mode = mode or self.mode
-        report = self.analyze(text, mode)
-        cache_fname = path.join(
-            self.asset_dir,
-            'anti_' + gen_objs_md5(text, mode, report.score) + '.md'
-        )
-        r = read_text(cache_fname)
-        if r:
-            return r
-        ques = self.build_rewrite_prompt(text, report, mode)
-        res = self.llm.ask_chatgpt_retry(
-            ques, self.model, self.args,
-            parse_output=ext_cont_block,
-        ).strip()
-        write_text(cache_fname, res)
-        return res
-
-    # ── 循环控制 ────────────────────────────────────
-
-    def is_acceptable(self, report: DiagnosisReport) -> bool:
-        """判断诊断报告是否达标：无高风险项，且综合评分 >= 80。"""
-        return report.score >= 80 and all(r.risk_level != "高" for r in report.risks)
+def is_acceptable(report: DiagnosisReport) -> bool:
+    """判定诊断报告是否达标：无高风险项，且综合评分 >= 80。"""
+    return report.score >= 80 and all(r.risk_level != "高" for r in report.risks)

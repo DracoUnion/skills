@@ -22,3 +22,7 @@ class DiagnosisReport(BaseModel):
     hit_ai_buzzwords: List[str] = Field(default_factory=list, description='命中的 AI 高频词')
     hit_transition_words: List[str] = Field(default_factory=list, description='命中的过渡词')
     hit_patterns: List[dict] = Field(default_factory=list, description='命中的 AI 结构模式')
+
+    def to_dict(self) -> dict:
+        """序列化为纯 dict（可直接 json.dumps）。"""
+        return self.model_dump()
