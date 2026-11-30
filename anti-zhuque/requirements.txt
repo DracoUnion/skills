@@ -1,0 +1,3 @@
+# anti-zhuque 必需依赖（第三方库按正常 pip 导入）
+openai>=1.0
+pydantic>=2.13
